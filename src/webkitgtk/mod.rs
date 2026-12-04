@@ -6,10 +6,7 @@ use dpi::LogicalPosition;
 use dpi::LogicalSize;
 use ffi::CookieManageExt;
 #[cfg(feature = "x11")]
-use gdkx11::{
-  X11Display,
-  ffi::{GdkX11Display, gdk_x11_window_foreign_new_for_display},
-};
+use gdkx11::{X11Display, X11Window, ffi::gdk_x11_window_foreign_new_for_display};
 #[cfg(feature = "x11")]
 use gtk::glib::{self, translate::FromGlibPtrFull};
 use gtk::{
@@ -72,6 +69,7 @@ struct X11Data {
   is_child: bool,
   xlib: Xlib,
   x11_display: *mut std::ffi::c_void,
+  /// The X window of the GdkWindow of `gtk_window`, a child of the X window we were given.
   x11_window: c_ulong,
   gtk_window: gtk::Window,
 }
@@ -79,11 +77,9 @@ struct X11Data {
 #[cfg(feature = "x11")]
 impl Drop for X11Data {
   fn drop(&mut self) {
-    // when not a child, `x11_window` is the window we were given, which we do not own
-    if self.is_child {
-      unsafe { (self.xlib.XDestroyWindow)(self.x11_display as _, self.x11_window) };
-    }
-    self.gtk_window.close();
+    // `gtk_window` owns its GdkWindow, so its destruction destroys the X window of the container
+    // through GDK and leaves the X window we were given as it was
+    unsafe { self.gtk_window.destroy() };
   }
 }
 
@@ -161,12 +157,29 @@ impl InnerWebView {
 
     let x11_display = unsafe { gdkx11::ffi::gdk_x11_display_get_xdisplay(raw) };
 
-    let x11_window = match is_child {
-      true => Self::create_container_x11_window(&xlib, x11_display as _, parent, &attributes),
-      false => parent,
+    // GDK gives no frame clock to the GdkWindow of an X window that it did not create, so the
+    // GdkWindow of the GtkWindow is one that GDK creates, as a child of the X window we were given
+    let parent_window = unsafe { gdk_x11_window_foreign_new_for_display(raw, parent) };
+    if parent_window.is_null() {
+      return Err(Error::GlibBoolError(glib::bool_error!(
+        "the X window {parent} does not exist on the X display of GDK"
+      )));
+    }
+    let parent_window = unsafe { gdk::Window::from_glib_full(parent_window) };
+
+    // GDK sizes windows in its own units, the X pixels divided by the scale of its display
+    let scale = parent_window.scale_factor();
+    let (x, y, width, height) = match is_child {
+      true => {
+        let (x, y, width, height) =
+          Self::container_x11_geometry(&xlib, x11_display as _, parent, &attributes);
+        (x / scale, y / scale, width / scale, height / scale)
+      }
+      false => (0, 0, parent_window.width(), parent_window.height()),
     };
 
-    let (gtk_window, vbox) = Self::create_gtk_window(raw, x11_window);
+    let (gtk_window, x11_window, vbox) =
+      Self::create_gtk_window(&parent_window, x, y, width.max(1), height.max(1))?;
 
     let visible = attributes.visible;
 
@@ -177,9 +190,6 @@ impl InnerWebView {
       // calling gtk_window.show_all() then hiding it again
       // seems to fix the issue.
       gtk_window.show_all();
-      if !visible {
-        let _ = w.set_visible(false);
-      }
 
       w.x11.replace(X11Data {
         is_child,
@@ -189,17 +199,22 @@ impl InnerWebView {
         gtk_window,
       });
 
+      if !visible {
+        let _ = w.set_visible(false);
+      }
+
       w
     })
   }
 
+  /// The position and the size in X pixels of the container of a child webview in `parent`.
   #[cfg(feature = "x11")]
-  fn create_container_x11_window(
+  fn container_x11_geometry(
     xlib: &Xlib,
     display: *mut _XDisplay,
     parent: c_ulong,
     attributes: &WebViewAttributes,
-  ) -> c_ulong {
+  ) -> (i32, i32, i32, i32) {
     let scale_factor = scale_factor_from_x11(xlib, display, parent);
     let (x, y) = attributes
       .bounds
@@ -208,47 +223,53 @@ impl InnerWebView {
       .unwrap_or((0, 0));
     let (width, height) = attributes
       .bounds
-      .map(|b| b.size.to_physical::<u32>(scale_factor))
+      .map(|b| b.size.to_physical::<i32>(scale_factor))
       .map(Into::into)
       // it is unlikey that bounds are not set because
       // we have a default for it, but anyways we need to have a fallback
       // and we need to use 1 not 0 here otherwise xlib will crash
       .unwrap_or((1, 1));
 
-    let window =
-      unsafe { (xlib.XCreateSimpleWindow)(display, parent, x, y, width, height, 0, 0, 0) };
-
-    if attributes.visible {
-      unsafe { (xlib.XMapWindow)(display, window) };
-    }
-
-    window
+    (x, y, width, height)
   }
 
+  /// Creates the GtkWindow of a webview at `x` and `y` in `parent`, with its own GdkWindow, and
+  /// returns it, the X window of its GdkWindow, and the box that holds the webview.
   #[cfg(feature = "x11")]
   pub fn create_gtk_window(
-    raw: *mut GdkX11Display,
-    x11_window: c_ulong,
-  ) -> (gtk::Window, gtk::Box) {
-    // Gdk.Window
-    let gdk_window = unsafe { gdk_x11_window_foreign_new_for_display(raw, x11_window) };
-    let gdk_window = unsafe { gdk::Window::from_glib_full(gdk_window) };
-
+    parent: &gdk::Window,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+  ) -> Result<(gtk::Window, c_ulong, gtk::Box)> {
     // Gtk.Window
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.connect_realize(glib::clone!(
-      #[weak]
-      gdk_window,
-      move |w| w.set_window(gdk_window)
-    ));
-    window.set_has_window(true);
+    window.set_default_size(width, height);
+    window.move_(x, y);
+    // GDK creates the GdkWindow of a top-level GtkWindow as a child of the root window, with a
+    // frame clock, and GTK registers the GtkWindow as its widget, which receives its events
     window.realize();
+    let gdk_window = window
+      .window()
+      .ok_or_else(|| glib::bool_error!("the realized GtkWindow of the webview has no GdkWindow"))?;
+    let x11_window = gdk_window
+      .downcast_ref::<X11Window>()
+      .ok_or_else(|| glib::bool_error!("the GdkWindow of the webview is not an X11 window"))?;
+    // the GdkWindow becomes a child of `parent`, which no window manager manages, so no window
+    // manager answers the frame synchronization of GDK, which would hold the frame clock after
+    // the first frame
+    x11_window.set_frame_sync_enabled(false);
+    // a GdkWindow in a GdkWindow that GDK did not create keeps its type and its frame clock, as
+    // the GdkWindow of a top-level window
+    gdk_window.reparent(parent, x, y);
+    let xid = x11_window.xid();
 
     // Gtk.Box (vertical)
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     window.add(&vbox);
 
-    (window, vbox)
+    Ok((window, xid, vbox))
   }
 
   pub fn new_gtk<W>(
@@ -1020,19 +1041,6 @@ impl InnerWebView {
   }
 
   #[cfg(feature = "x11")]
-  fn set_visible_x11(&self, visible: bool) {
-    if let Some(x11_data) = &self.x11 {
-      if x11_data.is_child {
-        if visible {
-          unsafe { (x11_data.xlib.XMapWindow)(x11_data.x11_display as _, x11_data.x11_window) };
-        } else {
-          unsafe { (x11_data.xlib.XUnmapWindow)(x11_data.x11_display as _, x11_data.x11_window) };
-        }
-      }
-    }
-  }
-
-  #[cfg(feature = "x11")]
   fn set_visible_gtk(&self, visible: bool) {
     if let Some(x11_data) = &self.x11 {
       if x11_data.is_child {
@@ -1046,9 +1054,6 @@ impl InnerWebView {
   }
 
   pub fn set_visible(&self, visible: bool) -> Result<()> {
-    #[cfg(feature = "x11")]
-    self.set_visible_x11(visible);
-
     if visible {
       self.webview.show_all();
       // GTK keeps the cached preferred size if the size request changes while the child is hidden.

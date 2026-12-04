@@ -220,6 +220,10 @@ sha2 = "0.11"
 base64 = "0.23"
 dom_query = { version = "0.30.0", default-features = false }
 
+[[test]]
+name = "container_window"
+harness = false
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = ["cfg(linux)", "cfg(gtk)"]
