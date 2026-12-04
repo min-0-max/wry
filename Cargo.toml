@@ -224,6 +224,10 @@ dom_query = { version = "0.30.0", default-features = false }
 name = "creation_activation"
 harness = false
 
+[[test]]
+name = "foreign_window_widget"
+harness = false
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = ["cfg(linux)", "cfg(gtk)"]
