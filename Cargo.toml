@@ -228,6 +228,10 @@ harness = false
 name = "foreign_window_widget"
 harness = false
 
+[[test]]
+name = "container_window"
+harness = false
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = ["cfg(linux)", "cfg(gtk)"]

@@ -7,8 +7,7 @@
 //!
 //! The test gives wry a top-level X window, once for a webview that fills it and once for a child webview, sends a focus change
 //! and a key press of the GdkWindow of each GtkWindow through `gtk_main_do_event`, and then drops the webviews: the drop
-//! unregisters each GtkWindow, so its close does not destroy the GdkWindow, which would end the process with an X error for the
-//! destroyed X window of the child webview, and the X window it was given stays mapped. It runs on the main thread
+//! destroys each GtkWindow with its own GdkWindow, and the X window it was given stays mapped. It runs on the main thread
 //! (`harness = false`), as GTK requires, and needs an X display.
 
 #[cfg(target_os = "linux")]
