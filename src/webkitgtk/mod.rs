@@ -74,6 +74,7 @@ struct X11Data {
   x11_display: *mut std::ffi::c_void,
   x11_window: c_ulong,
   gtk_window: gtk::Window,
+  gdk_window: gdk::Window,
 }
 
 #[cfg(feature = "x11")]
@@ -83,6 +84,10 @@ impl Drop for X11Data {
     if self.is_child {
       unsafe { (self.xlib.XDestroyWindow)(self.x11_display as _, self.x11_window) };
     }
+    // registered, `gtk_window` would receive the delete event of `close` and be destroyed, and the
+    // destruction unmaps and reparents `gdk_window`: the window we were given when not a child, and
+    // a destroyed X window when a child, which ends the process with an X error
+    self.gtk_window.unregister_window(&self.gdk_window);
     self.gtk_window.close();
   }
 }
@@ -166,7 +171,7 @@ impl InnerWebView {
       false => parent,
     };
 
-    let (gtk_window, vbox) = Self::create_gtk_window(raw, x11_window);
+    let (gtk_window, gdk_window, vbox) = Self::create_gtk_window(raw, x11_window);
 
     let visible = attributes.visible;
 
@@ -187,6 +192,7 @@ impl InnerWebView {
         x11_display: x11_display as _,
         x11_window,
         gtk_window,
+        gdk_window,
       });
 
       w
@@ -229,7 +235,7 @@ impl InnerWebView {
   pub fn create_gtk_window(
     raw: *mut GdkX11Display,
     x11_window: c_ulong,
-  ) -> (gtk::Window, gtk::Box) {
+  ) -> (gtk::Window, gdk::Window, gtk::Box) {
     // Gdk.Window
     let gdk_window = unsafe { gdk_x11_window_foreign_new_for_display(raw, x11_window) };
     let gdk_window = unsafe { gdk::Window::from_glib_full(gdk_window) };
@@ -239,7 +245,12 @@ impl InnerWebView {
     window.connect_realize(glib::clone!(
       #[weak]
       gdk_window,
-      move |w| w.set_window(gdk_window)
+      move |w| {
+        w.set_window(gdk_window.clone());
+        // `gtk_main_do_event` delivers an event of a GdkWindow to the widget registered on it,
+        // so the focus changes and the key events of the X window reach the GtkWindow
+        w.register_window(&gdk_window);
+      }
     ));
     window.set_has_window(true);
     window.realize();
@@ -248,7 +259,7 @@ impl InnerWebView {
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     window.add(&vbox);
 
-    (window, vbox)
+    (window, gdk_window, vbox)
   }
 
   pub fn new_gtk<W>(
